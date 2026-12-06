@@ -2,20 +2,22 @@ import React, { useState } from 'react';
 import { ArrowRight, BookOpen, CheckCircle2, Lock, Mail, ShieldCheck, Sparkles, X } from 'lucide-react';
 
 interface LoginScreenProps {
-  onLogin: (email: string, password: string) => void;
+  onLogin: (email: string, password: string) => Promise<string | null>;
   defaultEmail: string;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin, defaultEmail }) => {
   const [email, setEmail] = useState(defaultEmail);
-  const [password, setPassword] = useState('••••••••••••');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [showForgotModal, setShowForgotModal] = useState(false);
   const [resetEmail, setResetEmail] = useState(defaultEmail);
   const [resetSent, setResetSent] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     if (!email.trim() || !email.includes('@')) {
       setError('Please enter a valid institutional email address.');
       return;
@@ -25,7 +27,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin, defaultEmail 
       return;
     }
     setError('');
-    onLogin(email.trim(), password);
+    setSubmitting(true);
+    try {
+      const loginError = await onLogin(email.trim(), password);
+      if (loginError) {
+        setError(loginError);
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleForgotSubmit = (e: React.FormEvent) => {
@@ -244,16 +254,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin, defaultEmail 
 
             <button
               type="submit"
-              className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#1e3a8a] to-[#4f46e5] hover:from-[#172554] hover:to-[#4338ca] text-white font-semibold text-sm shadow-lg shadow-indigo-600/25 flex items-center justify-center gap-2 transition cursor-pointer"
+              disabled={submitting}
+              className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#1e3a8a] to-[#4f46e5] hover:from-[#172554] hover:to-[#4338ca] disabled:opacity-60 text-white font-semibold text-sm shadow-lg shadow-indigo-600/25 flex items-center justify-center gap-2 transition cursor-pointer"
             >
-              Sign In to Operator Dashboard
+              {submitting ? 'Signing In...' : 'Sign In to Operator Dashboard'}
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
 
           <div className="mt-6 pt-6 border-t border-slate-100 flex items-center gap-2.5 text-xs text-slate-500">
             <ShieldCheck className="w-4 h-4 text-indigo-600 shrink-0" />
-            <span>Demo credentials pre-filled for immediate university operator preview.</span>
+            <span>Authenticated against live FastAPI &amp; Supabase operator directory.</span>
           </div>
         </div>
       </div>

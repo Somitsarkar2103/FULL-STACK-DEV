@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, X } from 'lucide-react';
 import {
   Book,
@@ -11,18 +11,24 @@ import {
   ScreenId,
   SystemSettings,
 } from './types/library';
+import { DEFAULT_SETTINGS } from './data/mockData';
 import {
-  DEFAULT_SETTINGS,
-  INITIAL_BOOKS,
-  INITIAL_CATEGORIES,
-  INITIAL_PROCESSING_HISTORY,
-} from './data/mockData';
-import {
+  addBookCopiesApi,
   ApiRequestError,
+  createBookApi,
+  createCategoryApi,
+  deleteBookApi,
+  deleteCategoryApi,
+  fetchAllBooksApi,
+  fetchCategoriesApi,
+  fetchCurrentAdminSession,
   loginAdminApi,
   lookupCatalogAvailabilityAfterIdentification,
   processBookCoverImage,
   submitCategoryCorrectionApi,
+  updateBookApi,
+  updateCategoryApi,
+  updateCopyStatusApi,
 } from './services/api';
 import { LoginScreen } from './components/LoginScreen';
 import { SidebarLayout } from './components/SidebarLayout';
@@ -51,9 +57,9 @@ export function App() {
   );
   const [activeScreen, setActiveScreen] = useState<ScreenId>('dashboard');
 
-  const [books, setBooks] = useState<Book[]>(INITIAL_BOOKS);
-  const [categories, setCategories] = useState<CategoryItem[]>(INITIAL_CATEGORIES);
-  const [history, setHistory] = useState<ProcessingRecord[]>(INITIAL_PROCESSING_HISTORY);
+  const [books, setBooks] = useState<Book[]>([]);
+  const [categories, setCategories] = useState<CategoryItem[]>([]);
+  const [history, setHistory] = useState<ProcessingRecord[]>([]);
   const [settings, setSettings] = useState<SystemSettings>(DEFAULT_SETTINGS);
 
   const [activeScanPayload, setActiveScanPayload] = useState<ScanPayload | null>(null);
@@ -69,12 +75,60 @@ export function App() {
   const scanLockRef = useRef(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
     window.setTimeout(() => {
       setToastMessage((curr) => (curr === msg ? null : curr));
     }, 4000);
-  };
+  }, []);
+
+  const refreshCatalogFromBackend = useCallback(async () => {
+    try {
+      const [liveBooks, liveCategories] = await Promise.all([
+        fetchAllBooksApi(),
+        fetchCategoriesApi(),
+      ]);
+      setBooks(liveBooks);
+      setCategories(liveCategories);
+    } catch (err) {
+      const msg =
+        err instanceof ApiRequestError
+          ? err.detail
+          : 'Unable to sync catalog from FastAPI backend.';
+      showToast(msg);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    let active = true;
+    const restoreSession = async () => {
+      if (!authToken) return;
+      try {
+        const session = await fetchCurrentAdminSession(authToken);
+        if (!active) return;
+        if (session.role === 'admin') {
+          setSettings((prev) => ({
+            ...prev,
+            operatorEmail: session.email,
+            operatorName: session.name,
+          }));
+          setIsAuthenticated(true);
+          await refreshCatalogFromBackend();
+        } else {
+          window.sessionStorage.removeItem('smartlib_admin_token');
+          setAuthToken(null);
+        }
+      } catch {
+        if (!active) return;
+        window.sessionStorage.removeItem('smartlib_admin_token');
+        setAuthToken(null);
+      }
+    };
+    void restoreSession();
+    return () => {
+      active = false;
+    };
+  }, [authToken, refreshCatalogFromBackend]);
 
   const authenticateWithBackend = async (
     email: string,
@@ -82,6 +136,9 @@ export function App() {
   ): Promise<string | null> => {
     try {
       const auth = await loginAdminApi(email, password);
+      if (auth.user.role !== 'admin') {
+        return 'Administrator credentials are required for the operator console.';
+      }
       setAuthToken(auth.access_token);
       window.sessionStorage.setItem('smartlib_admin_token', auth.access_token);
       setSettings((prev) => ({
@@ -98,11 +155,16 @@ export function App() {
     }
   };
 
-  const handleLogin = async (email: string, password: string) => {
+  const handleLogin = async (email: string, password: string): Promise<string | null> => {
     setSettings((prev) => ({ ...prev, operatorEmail: email }));
-    await authenticateWithBackend(email, password);
+    const err = await authenticateWithBackend(email, password);
+    if (err) {
+      return err;
+    }
     setIsAuthenticated(true);
     setActiveScreen('dashboard');
+    await refreshCatalogFromBackend();
+    return null;
   };
 
   const runRealScanPipeline = async (payload: ScanPayload, tokenOverride?: string | null) => {
@@ -236,170 +298,185 @@ export function App() {
     void runRealScanPipeline(payload);
   };
 
-  const handleSaveVerifiedBook = (verified: VerifiedBookPayload) => {
+  const handleSaveVerifiedBook = async (verified: VerifiedBookPayload) => {
     const now = new Date();
     const dateStr = now.toISOString().slice(0, 10);
     const timeStr = now.toTimeString().slice(0, 5);
     const timestamp = `${dateStr} ${timeStr}`;
 
-    const catObj = categories.find((c) => c.name === verified.category);
-    const codePrefix = catObj?.code || 'GEN';
-    const bookId = `bk-${Date.now()}`;
+    const catObj = categories.find(
+      (c) => c.name.toLowerCase() === verified.category.toLowerCase()
+    );
 
-    const newBook: Book = {
-      id: bookId,
-      title: verified.title,
-      author: verified.author,
-      publisher: verified.publisher,
-      isbn: verified.isbn,
-      category: verified.category,
-      subject: verified.subject,
-      coverUrl: verified.coverUrl,
-      addedAt: dateStr,
-      lastScannedAt: timestamp,
-      confidenceScore: verified.confidenceScore,
-      isRecentScan: true,
-      copies: Array.from({ length: verified.copyCount }, (_, idx) => ({
-        id: `${bookId}-c${idx + 1}`,
-        accessionNumber: `ACC-${codePrefix}-${Math.floor(200 + Math.random() * 700)}-${idx + 1}`,
-        status: 'Available',
-        updatedAt: timestamp,
-        note: 'Newly verified via SmartLib AI',
-      })),
-    };
-
-    const newRecord: ProcessingRecord = {
-      id: `proc-${Date.now()}`,
-      timestamp,
-      coverUrl: verified.coverUrl,
-      detectedTitle: verified.title,
-      isbn: verified.isbn,
-      predictedCategory: verified.category,
-      confidenceScore: verified.confidenceScore,
-      status: verified.wasCorrected ? 'Corrected & Saved' : 'Verified',
-      operatorName: settings.operatorName,
-      durationMs: activeCandidate?.processingTimeMs || 0,
-      ocrSummary: `${verified.author} | ${verified.publisher} | ${verified.copyCount} copies registered`,
-    };
-
-    if (
-      verified.wasCorrected &&
-      verified.category &&
-      verified.category !== verified.originalPredictedCategory
-    ) {
-      void submitCategoryCorrectionApi(
+    try {
+      await createBookApi(
         {
           title: verified.title,
           author: verified.author,
+          publisher: verified.publisher,
+          isbn: verified.isbn,
+          category_id: catObj?.id ?? null,
           description: verified.subject,
-          ocr_text: verified.ocrLines,
-          predicted_category: verified.originalPredictedCategory || null,
-          corrected_category: verified.category,
+          cover_image_url: verified.coverUrl.startsWith('blob:') ? '' : verified.coverUrl,
+          initial_copies: verified.copyCount,
         },
         authToken
       );
+
+      if (
+        verified.wasCorrected &&
+        verified.category &&
+        verified.category !== verified.originalPredictedCategory
+      ) {
+        void submitCategoryCorrectionApi(
+          {
+            title: verified.title,
+            author: verified.author,
+            description: verified.subject,
+            ocr_text: verified.ocrLines,
+            predicted_category: verified.originalPredictedCategory || null,
+            corrected_category: verified.category,
+          },
+          authToken
+        );
+      }
+
+      const newRecord: ProcessingRecord = {
+        id: `proc-${Date.now()}`,
+        timestamp,
+        coverUrl: verified.coverUrl,
+        detectedTitle: verified.title,
+        isbn: verified.isbn,
+        predictedCategory: verified.category,
+        confidenceScore: verified.confidenceScore,
+        status: verified.wasCorrected ? 'Corrected & Saved' : 'Verified',
+        operatorName: settings.operatorName,
+        durationMs: activeCandidate?.processingTimeMs || 0,
+        ocrSummary: `${verified.author} | ${verified.publisher} | ${verified.copyCount} copies registered`,
+      };
+
+      await refreshCatalogFromBackend();
+      setHistory((prev) => [newRecord, ...prev]);
+      setActiveCandidate(null);
+      setActiveScanPayload(null);
+      setActiveScreen('collection');
+      showToast(`"${verified.title}" saved to Supabase with ${verified.copyCount} available copies.`);
+    } catch (err) {
+      const msg =
+        err instanceof ApiRequestError
+          ? err.detail
+          : 'Failed to save book to Supabase database.';
+      showToast(msg);
     }
-
-    setBooks((prev) => [newBook, ...prev]);
-    setHistory((prev) => [newRecord, ...prev]);
-    setActiveCandidate(null);
-    setActiveScanPayload(null);
-    setActiveScreen('collection');
-    showToast(`"${verified.title}" verified and saved with ${verified.copyCount} available copies.`);
   };
 
-  const handleUpdateBook = (updated: Book) => {
-    setBooks((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
-    showToast(`Updated metadata for "${updated.title}".`);
-  };
-
-  const handleDeleteBook = (bookId: string) => {
-    const target = books.find((b) => b.id === bookId);
-    setBooks((prev) => prev.filter((b) => b.id !== bookId));
-    if (target) {
-      showToast(`Removed "${target.title}" from catalog.`);
-    }
-  };
-
-  const handleToggleCopyStatus = (bookId: string, copyId: string, nextStatus: CopyStatus) => {
-    const timestamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-    setBooks((prev) =>
-      prev.map((book) => {
-        if (book.id !== bookId) return book;
-        return {
-          ...book,
-          copies: book.copies.map((c) =>
-            c.id === copyId ? { ...c, status: nextStatus, updatedAt: timestamp } : c
-          ),
-        };
-      })
+  const handleUpdateBook = async (updated: Book) => {
+    const catObj = categories.find(
+      (c) => c.name.toLowerCase() === updated.category.toLowerCase()
     );
-    showToast(`Copy status updated to ${nextStatus}.`);
-  };
-
-  const handleAddCopy = (bookId: string) => {
-    const timestamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-    setBooks((prev) =>
-      prev.map((book) => {
-        if (book.id !== bookId) return book;
-        const catObj = categories.find((c) => c.name === book.category);
-        const prefix = catObj?.code || 'LIB';
-        const nextIdx = book.copies.length + 1;
-        return {
-          ...book,
-          copies: [
-            ...book.copies,
-            {
-              id: `${book.id}-c${Date.now()}`,
-              accessionNumber: `ACC-${prefix}-${100 + nextIdx}`,
-              status: 'Available',
-              updatedAt: timestamp,
-              note: 'Added copy',
-            },
-          ],
-        };
-      })
-    );
-    showToast('Added 1 new available copy to inventory.');
-  };
-
-  const handleAddCategory = (cat: Omit<CategoryItem, 'id' | 'createdAt'>) => {
-    const created: CategoryItem = {
-      ...cat,
-      id: `cat-${Date.now()}`,
-      createdAt: new Date().toISOString().slice(0, 10),
-    };
-    setCategories((prev) => [...prev, created]);
-    showToast(`Created academic category "${created.name}".`);
-  };
-
-  const handleUpdateCategory = (updated: CategoryItem) => {
-    const existing = categories.find((c) => c.id === updated.id);
-    setCategories((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
-    if (existing && existing.name !== updated.name) {
-      setBooks((prev) =>
-        prev.map((b) => (b.category === existing.name ? { ...b, category: updated.name } : b))
+    try {
+      await updateBookApi(
+        updated.id,
+        {
+          title: updated.title,
+          author: updated.author,
+          publisher: updated.publisher,
+          isbn: updated.isbn,
+          category_id: catObj?.id ?? null,
+          description: updated.subject,
+        },
+        authToken
       );
+      await refreshCatalogFromBackend();
+      showToast(`Updated metadata for "${updated.title}".`);
+    } catch (err) {
+      showToast(err instanceof ApiRequestError ? err.detail : 'Failed to update book.');
     }
-    showToast(`Updated category "${updated.name}".`);
   };
 
-  const handleDeleteCategory = (catId: string) => {
+  const handleDeleteBook = async (bookId: string) => {
+    const target = books.find((b) => b.id === bookId);
+    try {
+      await deleteBookApi(bookId, authToken);
+      await refreshCatalogFromBackend();
+      if (target) {
+        showToast(`Removed "${target.title}" from catalog.`);
+      }
+    } catch (err) {
+      showToast(err instanceof ApiRequestError ? err.detail : 'Failed to delete book.');
+    }
+  };
+
+  const handleToggleCopyStatus = async (
+    _bookId: string,
+    copyId: string,
+    nextStatus: CopyStatus
+  ) => {
+    try {
+      await updateCopyStatusApi(copyId, nextStatus, authToken);
+      await refreshCatalogFromBackend();
+      showToast(`Copy status updated to ${nextStatus}.`);
+    } catch (err) {
+      showToast(err instanceof ApiRequestError ? err.detail : 'Failed to update copy status.');
+    }
+  };
+
+  const handleAddCopy = async (bookId: string) => {
+    try {
+      await addBookCopiesApi(bookId, 1, authToken);
+      await refreshCatalogFromBackend();
+      showToast('Added 1 new available copy to inventory.');
+    } catch (err) {
+      showToast(err instanceof ApiRequestError ? err.detail : 'Failed to add physical copy.');
+    }
+  };
+
+  const handleAddCategory = async (cat: Omit<CategoryItem, 'id' | 'createdAt'>) => {
+    try {
+      const created = await createCategoryApi(
+        { category_name: cat.name, description: cat.description },
+        authToken
+      );
+      await refreshCatalogFromBackend();
+      showToast(`Created academic category "${created.name}".`);
+    } catch (err) {
+      showToast(err instanceof ApiRequestError ? err.detail : 'Failed to create category.');
+    }
+  };
+
+  const handleUpdateCategory = async (updated: CategoryItem) => {
+    try {
+      await updateCategoryApi(
+        updated.id,
+        { category_name: updated.name, description: updated.description },
+        authToken
+      );
+      await refreshCatalogFromBackend();
+      showToast(`Updated category "${updated.name}".`);
+    } catch (err) {
+      showToast(err instanceof ApiRequestError ? err.detail : 'Failed to update category.');
+    }
+  };
+
+  const handleDeleteCategory = async (catId: string) => {
     const target = categories.find((c) => c.id === catId);
-    setCategories((prev) => prev.filter((c) => c.id !== catId));
-    if (target) {
-      showToast(`Deleted category "${target.name}".`);
+    try {
+      await deleteCategoryApi(catId, authToken);
+      await refreshCatalogFromBackend();
+      if (target) {
+        showToast(`Deleted category "${target.name}".`);
+      }
+    } catch (err) {
+      showToast(err instanceof ApiRequestError ? err.detail : 'Failed to delete category.');
     }
   };
 
-  const handleResetDemoData = () => {
-    setBooks(INITIAL_BOOKS);
-    setCategories(INITIAL_CATEGORIES);
-    setHistory(INITIAL_PROCESSING_HISTORY);
+  const handleResetDemoData = async () => {
     setSettings(DEFAULT_SETTINGS);
     setActiveCandidate(null);
     setActiveScanPayload(null);
-    showToast('Sample university library catalog restored.');
+    await refreshCatalogFromBackend();
+    showToast('Synchronized live library catalog from Supabase.');
   };
 
   if (!isAuthenticated) {

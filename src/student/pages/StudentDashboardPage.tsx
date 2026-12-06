@@ -34,7 +34,7 @@ export const StudentDashboardPage: React.FC = () => {
       try {
         const [statsRes, booksRes, catsRes] = await Promise.all([
           fetchLibraryStats(),
-          searchBooksApi({ available_only: true, page: 1, page_size: 4 }),
+          searchBooksApi({ page: 1, page_size: 4 }),
           fetchCategories(),
         ]);
         if (!active) return;
@@ -140,21 +140,76 @@ export const StudentDashboardPage: React.FC = () => {
             </p>
           </div>
 
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Available Copies Now
-              </span>
-              <div className="rounded-lg bg-emerald-50 p-2 text-emerald-600">
-                <BookOpen className="h-4 w-4" />
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  Live Catalog Inventory
+                </span>
+                <div className="rounded-lg bg-emerald-50 p-2 text-emerald-600">
+                  <BookOpen className="h-4 w-4" />
+                </div>
               </div>
+              <p className="mt-3 text-2xl font-bold text-slate-900">
+                {isLoading ? '—' : stats?.available_copies ?? 0}
+                <span className="ml-1.5 text-xs font-medium text-slate-500">available</span>
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                {isLoading
+                  ? 'Loading...'
+                  : `${stats?.total_books ?? 0} titles · ${stats?.total_copies ?? 0} copies (${stats?.unavailable_copies ?? 0} issued)`}
+              </p>
             </div>
-            <p className="mt-3 text-2xl font-bold text-slate-900">
-              {isLoading ? '—' : stats?.available_copies ?? 0}
-            </p>
-            <p className="mt-1 text-xs text-slate-500">
-              Across {isLoading ? '—' : stats?.total_books ?? 0} catalog titles ({stats?.total_copies ?? 0} total copies)
-            </p>
+        </section>
+
+        {/* Live Library Catalog Overview (Single Source of Truth with Admin) */}
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="flex items-center justify-between mb-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">Live Library Inventory</h3>
+              <p className="text-xs text-slate-500">
+                Synchronized directly with Supabase catalog and copy availability
+              </p>
+            </div>
+            <Link
+              to="/student/explore"
+              className="text-xs font-semibold text-indigo-600 hover:text-indigo-700"
+            >
+              Browse Catalog →
+            </Link>
+          </div>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded-xl bg-slate-50 px-4 py-3 border border-slate-100">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                Total Titles
+              </p>
+              <p className="mt-1 text-xl font-bold text-slate-900">
+                {isLoading ? '—' : stats?.total_books ?? 0}
+              </p>
+            </div>
+            <div className="rounded-xl bg-slate-50 px-4 py-3 border border-slate-100">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                Total Copies
+              </p>
+              <p className="mt-1 text-xl font-bold text-slate-900">
+                {isLoading ? '—' : stats?.total_copies ?? 0}
+              </p>
+            </div>
+            <div className="rounded-xl bg-emerald-50/70 px-4 py-3 border border-emerald-100">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">
+                Available Copies
+              </p>
+              <p className="mt-1 text-xl font-bold text-emerald-800">
+                {isLoading ? '—' : stats?.available_copies ?? 0}
+              </p>
+            </div>
+            <div className="rounded-xl bg-amber-50/70 px-4 py-3 border border-amber-100">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-700">
+                Unavailable / Issued
+              </p>
+              <p className="mt-1 text-xl font-bold text-amber-800">
+                {isLoading ? '—' : stats?.unavailable_copies ?? 0}
+              </p>
+            </div>
           </div>
         </section>
 
@@ -163,9 +218,9 @@ export const StudentDashboardPage: React.FC = () => {
           <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
             <div className="flex items-center justify-between">
               <div>
-                <h3 className="text-base font-semibold text-slate-900">Available in Library Right Now</h3>
+                <h3 className="text-base font-semibold text-slate-900">Recent Library Catalog</h3>
                 <p className="text-xs text-slate-500">
-                  Live Supabase inventory records with available physical copies
+                  Live Supabase inventory records synced directly with the Admin catalog
                 </p>
               </div>
               <Link
@@ -185,10 +240,10 @@ export const StudentDashboardPage: React.FC = () => {
             ) : recommendedBooks.length === 0 ? (
               <div className="mt-4 rounded-xl border border-dashed border-slate-200 bg-slate-50 p-8 text-center">
                 <p className="text-sm font-medium text-slate-700">
-                  No books currently marked available in the catalog.
+                  No books registered in the catalog yet.
                 </p>
                 <p className="mt-1 text-xs text-slate-500">
-                  Browse the full catalog to see all registered titles and copy statuses.
+                  Books added or scanned by the library administrator in Supabase will appear here automatically.
                 </p>
               </div>
             ) : (

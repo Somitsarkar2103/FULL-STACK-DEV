@@ -1,4 +1,11 @@
-import { DatabaseMatchResult, ExistingCatalogMatch } from '../types/library';
+import {
+  Book,
+  CategoryItem,
+  CopyStatus,
+  DatabaseMatchResult,
+  ExistingCatalogMatch,
+} from '../types/library';
+import { createAcademicCoverSvg } from '../utils/coverGenerator';
 
 export const API_BASE_URL =
   (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') ||
@@ -191,6 +198,328 @@ export async function fetchAndroidIpCameraSnapshot(
   return new File([blob], `android-wifi-capture-${Date.now()}.${ext}`, {
     type: blob.type || 'image/jpeg',
   });
+}
+
+export interface BackendBookCopyDto {
+  id: string;
+  book_id: string;
+  status: CopyStatus;
+  created_at: string;
+}
+
+export interface BackendBookDto {
+  id: string;
+  title: string;
+  author: string;
+  publisher: string;
+  isbn: string;
+  category_id: string | null;
+  category_name: string | null;
+  description: string;
+  cover_image_url: string;
+  created_at: string;
+  total_copies: number;
+  available_copies: number;
+  unavailable_copies: number;
+  status: 'Available' | 'Unavailable';
+  copies: BackendBookCopyDto[];
+}
+
+export interface BackendCategoryDto {
+  id: string;
+  category_name: string;
+  description: string;
+  book_count: number;
+  total_copies: number;
+  available_copies: number;
+}
+
+const CATEGORY_COLOR_PALETTE = [
+  '#4F46E5',
+  '#1D4ED8',
+  '#0F766E',
+  '#0369A1',
+  '#4338CA',
+  '#334155',
+  '#1E40AF',
+  '#6366F1',
+];
+
+function deriveCategoryCode(name: string): string {
+  const words = name
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 1) return words[0].slice(0, 4).toUpperCase();
+  return words
+    .map((w) => w[0])
+    .join('')
+    .slice(0, 5)
+    .toUpperCase();
+}
+
+export function mapBackendCategoryToAdminCategory(
+  dto: BackendCategoryDto,
+  index = 0
+): CategoryItem {
+  return {
+    id: dto.id,
+    name: dto.category_name,
+    code: deriveCategoryCode(dto.category_name),
+    description: dto.description || '',
+    color: CATEGORY_COLOR_PALETTE[index % CATEGORY_COLOR_PALETTE.length],
+    createdAt: '',
+  };
+}
+
+export function mapBackendBookToAdminBook(dto: BackendBookDto): Book {
+  const categoryName = dto.category_name || 'Uncategorized';
+  const code = deriveCategoryCode(categoryName);
+  const coverUrl =
+    dto.cover_image_url?.trim() ||
+    createAcademicCoverSvg({
+      title: dto.title,
+      author: dto.author,
+      publisher: dto.publisher || 'University Press',
+      category: categoryName,
+      primaryColor: '#1E3A8A',
+      accentColor: '#4F46E5',
+    });
+
+  return {
+    id: dto.id,
+    title: dto.title,
+    author: dto.author,
+    publisher: dto.publisher || '',
+    isbn: dto.isbn,
+    category: categoryName,
+    subject: dto.description || categoryName,
+    coverUrl,
+    addedAt: (dto.created_at || '').slice(0, 10),
+    copies: (dto.copies || []).map((c, idx) => ({
+      id: c.id,
+      accessionNumber: `ACC-${code}-${String(101 + idx)}-${c.id.slice(0, 4).toUpperCase()}`,
+      status: c.status,
+      updatedAt: (c.created_at || '').slice(0, 16).replace('T', ' '),
+      note: c.status === 'Available' ? 'Ready for issue' : 'Issued',
+    })),
+  };
+}
+
+export async function fetchCurrentAdminSession(token: string): Promise<{
+  sub: string;
+  role: string;
+  email: string;
+  name: string;
+}> {
+  const response = await fetch(`${API_BASE_URL}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, await parseErrorDetail(response));
+  }
+  return (await response.json()) as { sub: string; role: string; email: string; name: string };
+}
+
+export async function fetchAllBooksApi(): Promise<Book[]> {
+  const allItems: BackendBookDto[] = [];
+  let page = 1;
+  const pageSize = 100;
+
+  while (true) {
+    const response = await fetch(`${API_BASE_URL}/api/books?page=${page}&page_size=${pageSize}`);
+    if (!response.ok) {
+      throw new ApiRequestError(response.status, await parseErrorDetail(response));
+    }
+    const data = (await response.json()) as {
+      items: BackendBookDto[];
+      total: number;
+    };
+    const items = Array.isArray(data.items) ? data.items : [];
+    allItems.push(...items);
+    if (allItems.length >= (data.total ?? items.length) || items.length < pageSize) {
+      break;
+    }
+    page += 1;
+  }
+
+  return allItems.map(mapBackendBookToAdminBook);
+}
+
+export async function fetchCategoriesApi(): Promise<CategoryItem[]> {
+  const response = await fetch(`${API_BASE_URL}/api/categories`);
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, await parseErrorDetail(response));
+  }
+  const data = (await response.json()) as { items: BackendCategoryDto[] };
+  return (data.items || []).map((c, idx) => mapBackendCategoryToAdminCategory(c, idx));
+}
+
+export async function createBookApi(
+  payload: {
+    title: string;
+    author: string;
+    publisher: string;
+    isbn: string;
+    category_id: string | null;
+    description: string;
+    cover_image_url: string;
+    initial_copies: number;
+  },
+  token: string | null
+): Promise<Book> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const response = await fetch(`${API_BASE_URL}/api/books`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, await parseErrorDetail(response));
+  }
+  return mapBackendBookToAdminBook((await response.json()) as BackendBookDto);
+}
+
+export async function updateBookApi(
+  bookId: string,
+  payload: {
+    title?: string;
+    author?: string;
+    publisher?: string;
+    isbn?: string;
+    category_id?: string | null;
+    description?: string;
+  },
+  token: string | null
+): Promise<Book> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const response = await fetch(`${API_BASE_URL}/api/books/${encodeURIComponent(bookId)}`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, await parseErrorDetail(response));
+  }
+  return mapBackendBookToAdminBook((await response.json()) as BackendBookDto);
+}
+
+export async function deleteBookApi(bookId: string, token: string | null): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const response = await fetch(`${API_BASE_URL}/api/books/${encodeURIComponent(bookId)}`, {
+    method: 'DELETE',
+    headers,
+  });
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, await parseErrorDetail(response));
+  }
+}
+
+export async function addBookCopiesApi(
+  bookId: string,
+  count: number,
+  token: string | null
+): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const response = await fetch(
+    `${API_BASE_URL}/api/availability/books/${encodeURIComponent(bookId)}/copies`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ count }),
+    }
+  );
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, await parseErrorDetail(response));
+  }
+}
+
+export async function updateCopyStatusApi(
+  copyId: string,
+  status: CopyStatus,
+  token: string | null
+): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const response = await fetch(
+    `${API_BASE_URL}/api/availability/copies/${encodeURIComponent(copyId)}`,
+    {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status }),
+    }
+  );
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, await parseErrorDetail(response));
+  }
+}
+
+export async function createCategoryApi(
+  payload: { category_name: string; description: string },
+  token: string | null
+): Promise<CategoryItem> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const response = await fetch(`${API_BASE_URL}/api/categories`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, await parseErrorDetail(response));
+  }
+  return mapBackendCategoryToAdminCategory((await response.json()) as BackendCategoryDto);
+}
+
+export async function updateCategoryApi(
+  categoryId: string,
+  payload: { category_name: string; description: string },
+  token: string | null
+): Promise<CategoryItem> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const response = await fetch(
+    `${API_BASE_URL}/api/categories/${encodeURIComponent(categoryId)}`,
+    {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, await parseErrorDetail(response));
+  }
+  return mapBackendCategoryToAdminCategory((await response.json()) as BackendCategoryDto);
+}
+
+export async function deleteCategoryApi(
+  categoryId: string,
+  token: string | null
+): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const response = await fetch(
+    `${API_BASE_URL}/api/categories/${encodeURIComponent(categoryId)}`,
+    {
+      method: 'DELETE',
+      headers,
+    }
+  );
+  if (!response.ok) {
+    throw new ApiRequestError(response.status, await parseErrorDetail(response));
+  }
 }
 
 export async function submitCategoryCorrectionApi(
