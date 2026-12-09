@@ -1,6 +1,19 @@
 from contextlib import asynccontextmanager
 import logging
+from pathlib import Path
 import sys
+import types
+
+# Allow `from backend.*` imports to resolve when deployed standalone with root="backend" on Vercel
+_BACKEND_DIR = Path(__file__).resolve().parent
+try:
+    import backend as _backend_pkg  # noqa: F401
+except ModuleNotFoundError:
+    _pkg = types.ModuleType("backend")
+    _pkg.__path__ = [str(_BACKEND_DIR)]
+    _pkg.__package__ = "backend"
+    _pkg.__file__ = str(_BACKEND_DIR / "__init__.py")
+    sys.modules["backend"] = _pkg
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -76,6 +89,7 @@ def root():
 
 
 @app.get("/health", tags=["Health"])
+@app.get("/api/health", tags=["Health"])
 def health_check():
     db_ok, db_message = check_database_connection()
     return {

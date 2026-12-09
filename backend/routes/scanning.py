@@ -1,8 +1,12 @@
+from dataclasses import asdict
 import ipaddress
 import logging
+import os
+from pathlib import Path
 import socket
-from typing import Optional
-from urllib.parse import urlparse
+import sys
+from typing import Any, Dict, Optional
+from urllib.parse import urljoin, urlparse
 from uuid import UUID
 
 import httpx
@@ -21,13 +25,48 @@ from backend.schemas.scanning import (
 )
 from backend.services.matching_service import match_ocr_book_in_database
 from backend.utils.security import require_admin
-from ml.classification import TARGET_CATEGORIES, save_operator_correction
-from ml.pipeline import get_pipeline_health, process_book_cover_bytes
 
 logger = logging.getLogger("smartlib.scanning")
 MAX_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 
+TARGET_CATEGORIES = [
+    "Computer Science",
+    "Mathematics",
+    "Physics",
+    "Chemistry",
+    "Electronics",
+    "Mechanical Engineering",
+    "Civil Engineering",
+    "Electrical Engineering",
+    "Data Science and AI",
+    "Other",
+]
+
 router = APIRouter(prefix="/api/scanning", tags=["AI Scanning"])
+
+
+def _get_ml_service_url() -> str:
+    """Return the bound internal ML service URL injected by Vercel (if configured)."""
+    return os.environ.get("ML_URL", "").strip()
+
+
+def _import_local_ml_module(module_name: str):
+    """Fallback lazy import for local single-process runs/tests when ML_URL is unset."""
+    repo_root = str(Path(__file__).resolve().parents[2])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    if module_name == "pipeline":
+        from ml import pipeline
+
+        return pipeline
+    from ml import classification
+
+    return classification
+
+
+def _build_ml_endpoint(base_url: str, path: str) -> str:
+    normalized = base_url if base_url.endswith("/") else f"{base_url}/"
+    return urljoin(normalized, path.lstrip("/"))
 
 
 def _get_optional_db(request: Request):
@@ -47,9 +86,34 @@ def _get_optional_db(request: Request):
 
 
 @router.get("/status", response_model=ScanningStatusResponse)
-def get_scanning_status():
+async def get_scanning_status():
     """Report live readiness of OpenCV, EasyOCR, and the Scikit-learn subject classifier."""
-    health = get_pipeline_health()
+    ml_url = _get_ml_service_url()
+    if ml_url:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(_build_ml_endpoint(ml_url, "status"))
+                resp.raise_for_status()
+                return ScanningStatusResponse(**resp.json())
+        except Exception as exc:
+            logger.warning("ML service /status unreachable at %s: %s", ml_url, exc)
+            return ScanningStatusResponse(
+                ml_pipeline_ready=False,
+                opencv_available=False,
+                easyocr_available=False,
+                classifier_trained=False,
+                message=f"Internal ML service unavailable: {exc}",
+            )
+
+    try:
+        pipeline = _import_local_ml_module("pipeline")
+    except ModuleNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="ML service binding ML_URL is not configured and local ml package is unavailable.",
+        ) from exc
+
+    health = pipeline.get_pipeline_health()
     if health["ml_pipeline_ready"] and health["classifier_trained"]:
         msg = "OpenCV, EasyOCR, and trained Scikit-learn subject classifier are ready."
     elif health["ml_pipeline_ready"]:
@@ -105,31 +169,72 @@ async def process_book_cover(
         enable_external_lookup,
     )
 
-    try:
-        result = process_book_cover_bytes(
-            image_bytes,
-            enable_external_lookup=enable_external_lookup,
-        )
-    except ValueError as exc:
-        logger.warning("Invalid image rejected for '%s': %s", file.filename, exc)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-    except Exception as exc:
-        logger.exception("Book cover recognition pipeline failed for '%s'", file.filename)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Book cover recognition pipeline failed: {exc}",
-        ) from exc
+    ml_url = _get_ml_service_url()
+    ml_data: Dict[str, Any]
+    if ml_url:
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                resp = await client.post(
+                    _build_ml_endpoint(ml_url, "process"),
+                    files={
+                        "file": (
+                            file.filename or "cover.jpg",
+                            image_bytes,
+                            file.content_type or "image/jpeg",
+                        )
+                    },
+                    data={"enable_external_lookup": str(enable_external_lookup).lower()},
+                )
+            if resp.status_code == status.HTTP_400_BAD_REQUEST:
+                detail = resp.json().get("detail", "Invalid image.")
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+            resp.raise_for_status()
+            ml_data = resp.json()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Internal ML service call failed for '%s'", file.filename)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Book cover recognition service failed: {exc}",
+            ) from exc
+    else:
+        try:
+            pipeline = _import_local_ml_module("pipeline")
+            result = pipeline.process_book_cover_bytes(
+                image_bytes,
+                enable_external_lookup=enable_external_lookup,
+            )
+            ml_data = asdict(result)
+        except ModuleNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="ML service binding ML_URL is not configured and local ml package is unavailable.",
+            ) from exc
+        except ValueError as exc:
+            logger.warning("Invalid image rejected for '%s': %s", file.filename, exc)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        except Exception as exc:
+            logger.exception("Book cover recognition pipeline failed for '%s'", file.filename)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Book cover recognition pipeline failed: {exc}",
+            ) from exc
+
+    identified_book = ml_data.get("identified_book") or {}
+    extracted_text = ml_data.get("extracted_text") or []
+    confidence_scores = ml_data.get("confidence_scores") or {}
 
     # Strictly AFTER OCR & identification: fuzzy/ISBN lookup against Supabase database
     db_match_raw = match_ocr_book_in_database(
         db,
-        extracted_title=str(result.identified_book.get("title") or ""),
-        extracted_author=str(result.identified_book.get("author") or ""),
-        extracted_isbn=result.identified_book.get("isbn"),
-        raw_ocr_lines=result.extracted_text,
+        extracted_title=str(identified_book.get("title") or ""),
+        extracted_author=str(identified_book.get("author") or ""),
+        extracted_isbn=identified_book.get("isbn"),
+        raw_ocr_lines=extracted_text,
     )
     db_match = DatabaseMatchResult(**db_match_raw)
 
@@ -145,40 +250,40 @@ async def process_book_cover(
 
     matched_book = db_match.matched_book
     return ScanProcessResponse(
-        extracted_title=str(result.identified_book.get("title") or ""),
-        extracted_author=str(result.identified_book.get("author") or ""),
-        extracted_isbn=result.identified_book.get("isbn"),
+        extracted_title=str(identified_book.get("title") or ""),
+        extracted_author=str(identified_book.get("author") or ""),
+        extracted_isbn=identified_book.get("isbn"),
         confidence_score=float(
             matched_book.match_score
             if matched_book is not None
-            else result.confidence_scores.get("overall", 0.0)
+            else confidence_scores.get("overall", 0.0)
         ),
         matched_book_id=matched_book.book_id if matched_book is not None else None,
         database_match_status=db_match.match_status,
         available_copies=matched_book.available_copies if matched_book is not None else 0,
         total_copies=matched_book.total_copies if matched_book is not None else 0,
-        processing_status=result.processing_status,
-        extracted_text=result.extracted_text,
-        identified_book=result.identified_book,
-        predicted_subject=result.predicted_subject,
-        predicted_category=result.predicted_category,
-        confidence_scores=result.confidence_scores,
-        requires_manual_verification=result.requires_manual_verification,
-        classifier_trained=result.classifier_trained,
-        quality_metrics=result.quality_metrics,
-        detected_text_regions_count=result.detected_text_regions_count,
-        identification_source=result.identification_source,
-        match_certainty=result.match_certainty,
-        top_category_predictions=result.top_category_predictions,
+        processing_status=ml_data["processing_status"],
+        extracted_text=extracted_text,
+        identified_book=identified_book,
+        predicted_subject=ml_data.get("predicted_subject"),
+        predicted_category=ml_data.get("predicted_category"),
+        confidence_scores=confidence_scores,
+        requires_manual_verification=bool(ml_data.get("requires_manual_verification", False)),
+        classifier_trained=bool(ml_data.get("classifier_trained", False)),
+        quality_metrics=ml_data.get("quality_metrics") or {},
+        detected_text_regions_count=int(ml_data.get("detected_text_regions_count", 0)),
+        identification_source=str(ml_data.get("identification_source") or "none"),
+        match_certainty=str(ml_data.get("match_certainty") or "low"),
+        top_category_predictions=ml_data.get("top_category_predictions") or [],
         existing_catalog_match=catalog_match,
         database_match=db_match,
-        warnings=result.warnings,
-        processing_time_ms=result.processing_time_ms,
+        warnings=ml_data.get("warnings") or [],
+        processing_time_ms=int(ml_data.get("processing_time_ms", 0)),
     )
 
 
 @router.post("/correction", response_model=ClassificationCorrectionResponse)
-def submit_classification_correction(
+async def submit_classification_correction(
     payload: ClassificationCorrectionRequest,
     _admin=Depends(require_admin),
 ):
@@ -188,7 +293,25 @@ def submit_classification_correction(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"corrected_category must be one of: {', '.join(TARGET_CATEGORIES)}",
         )
-    saved_path = save_operator_correction(
+
+    ml_url = _get_ml_service_url()
+    if ml_url:
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(
+                    _build_ml_endpoint(ml_url, "correction"),
+                    json=payload.model_dump(),
+                )
+                resp.raise_for_status()
+                return ClassificationCorrectionResponse(**resp.json())
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Unable to record correction in internal ML service: {exc}",
+            ) from exc
+
+    classification = _import_local_ml_module("classification")
+    saved_path = classification.save_operator_correction(
         title=payload.title,
         author=payload.author,
         description=payload.description,

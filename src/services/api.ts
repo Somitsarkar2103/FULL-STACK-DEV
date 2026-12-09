@@ -8,8 +8,7 @@ import {
 import { createAcademicCoverSvg } from '../utils/coverGenerator';
 
 export const API_BASE_URL =
-  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') ||
-  'http://127.0.0.1:8000';
+  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') || '';
 
 export interface ScanProcessApiResponse {
   processing_status: 'completed' | 'needs_manual_verification' | 'no_text_detected';

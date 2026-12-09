@@ -7,8 +7,7 @@ import {
 } from '../types/student';
 
 export const STUDENT_API_BASE_URL =
-  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') ||
-  'http://127.0.0.1:8000';
+  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') || '';
 
 export class StudentApiError extends Error {
   status: number;
@@ -22,12 +21,13 @@ export class StudentApiError extends Error {
 }
 
 async function diagnoseConnectionFailure(): Promise<string> {
+  const targetLabel = STUDENT_API_BASE_URL || window.location.origin;
   try {
-    await fetch(`${STUDENT_API_BASE_URL}/health`, { method: 'GET', mode: 'no-cors' });
+    await fetch(`${STUDENT_API_BASE_URL}/api/health`, { method: 'GET', mode: 'no-cors' });
     const origin = typeof window !== 'undefined' ? window.location.origin : 'this origin';
-    return `Connected to ${STUDENT_API_BASE_URL}, but the browser blocked the request due to CORS policy from ${origin}. Verify backend CORS configuration.`;
+    return `Connected to ${targetLabel}, but the browser blocked the request due to CORS policy from ${origin}. Verify backend CORS configuration.`;
   } catch {
-    return `Unable to reach the library server at ${STUDENT_API_BASE_URL}. Please ensure FastAPI is running.`;
+    return `Unable to reach the library server at ${targetLabel}. Please ensure the backend service is running.`;
   }
 }
 

@@ -162,7 +162,6 @@ def save_operator_correction(
     corrected_category: str,
 ) -> Path:
     """Persist operator-corrected subject label as future supervised training data."""
-    DATASETS_DIR.mkdir(parents=True, exist_ok=True)
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "title": title.strip(),
@@ -172,9 +171,17 @@ def save_operator_correction(
         "predicted_category": predicted_category,
         "corrected_category": corrected_category.strip(),
     }
-    with CORRECTIONS_PATH.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return CORRECTIONS_PATH
+    target_path = CORRECTIONS_PATH
+    try:
+        DATASETS_DIR.mkdir(parents=True, exist_ok=True)
+        with target_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        # Vercel serverless deployments mount the code directory read-only; /tmp is writable.
+        target_path = Path("/tmp/smartlib_operator_corrections.jsonl")
+        with target_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return target_path
 
 
 def load_training_corpus() -> Tuple[List[str], List[str]]:

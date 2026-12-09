@@ -40,13 +40,18 @@ def _get_easyocr_reader():
             if _READER_INSTANCE is None:
                 import easyocr
 
-                EASYOCR_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+                model_dir = EASYOCR_MODELS_DIR
+                try:
+                    model_dir.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    model_dir = Path("/tmp/easyocr")
+                    model_dir.mkdir(parents=True, exist_ok=True)
                 _READER_INSTANCE = easyocr.Reader(
                     ["en"],
                     gpu=False,
                     verbose=False,
-                    model_storage_directory=str(EASYOCR_MODELS_DIR),
-                    user_network_directory=str(EASYOCR_MODELS_DIR),
+                    model_storage_directory=str(model_dir),
+                    user_network_directory=str(model_dir),
                 )
     return _READER_INSTANCE
 
