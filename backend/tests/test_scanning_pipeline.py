@@ -420,3 +420,86 @@ def test_ml_service_unreachable_returns_503_without_leaking_url(scanning_client,
     assert res.status_code == 503
     assert "private-ml-secret" not in res.text
     assert "super-secret-ml-key" not in res.text
+
+
+def test_optional_ml_unconfigured_mode_returns_503_and_keeps_core_api_working(
+    scanning_client, monkeypatch
+):
+    """
+    Simulate deploying backend alone on Vercel without ML_URL, ML_API_KEY, or local ml/:
+    - Core health, catalog, categories, availability, and auth enforcement remain 200 / 401.
+    - Scanning endpoints remain protected by admin auth and return sanitized HTTP 503.
+    """
+    from backend.routes import scanning as scanning_route
+
+    client, headers = scanning_client
+    monkeypatch.delenv("ML_URL", raising=False)
+    monkeypatch.delenv("ML_API_KEY", raising=False)
+
+    def _missing_ml(_name: str):
+        raise ModuleNotFoundError("No module named 'ml'")
+
+    monkeypatch.setattr(scanning_route, "_import_local_ml_module", _missing_ml)
+
+    # Health endpoints report ml_service unconfigured without failing DB/app health
+    for path in ("/health", "/api/health"):
+        h = client.get(path)
+        assert h.status_code == 200, h.text
+        body = h.json()
+        assert body["ml_service"] == {
+            "configured": False,
+            "mode": "unconfigured",
+            "reachable": False,
+            "status": "unconfigured",
+        }
+        assert "ML_URL" not in h.text and "JWT" not in h.text
+
+    # Core APIs work normally without ML configured
+    assert client.get("/api/books").status_code == 200
+    assert client.get("/api/categories").status_code == 200
+    assert client.get("/api/availability/stats").status_code == 200
+
+    # Authentication is never bypassed when ML is unconfigured
+    assert client.post(
+        "/api/scanning/process",
+        files={"file": ("blank.png", _render_blank_png(), "image/png")},
+    ).status_code == 401
+    assert client.post(
+        "/api/scanning/correction",
+        json={
+            "title": "Test",
+            "author": "Author",
+            "description": "",
+            "ocr_text": [],
+            "predicted_category": "Other",
+            "corrected_category": "Computer Science",
+        },
+    ).status_code == 401
+
+    # Authenticated scanning endpoints return sanitized HTTP 503
+    s_res = client.get("/api/scanning/status")
+    assert s_res.status_code == 503
+    assert "not configured" in s_res.json()["detail"].lower()
+
+    p_res = client.post(
+        "/api/scanning/process",
+        headers=headers,
+        files={"file": ("blank.png", _render_blank_png(), "image/png")},
+    )
+    assert p_res.status_code == 503
+    assert "not configured" in p_res.json()["detail"].lower()
+
+    c_res = client.post(
+        "/api/scanning/correction",
+        headers=headers,
+        json={
+            "title": "Test",
+            "author": "Author",
+            "description": "",
+            "ocr_text": [],
+            "predicted_category": "Other",
+            "corrected_category": "Computer Science",
+        },
+    )
+    assert c_res.status_code == 503
+    assert "not configured" in c_res.json()["detail"].lower()

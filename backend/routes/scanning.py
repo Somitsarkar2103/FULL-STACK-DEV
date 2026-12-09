@@ -46,10 +46,15 @@ TARGET_CATEGORIES = [
 router = APIRouter(prefix="/api/scanning", tags=["AI Scanning"])
 
 
+_ML_NOT_CONFIGURED_DETAIL = (
+    "Book scanning and OCR service is not configured for this deployment."
+)
+
+
 def _get_ml_service_url() -> str:
-    """Return and validate the external/bound ML service URL from env or settings."""
+    """Return and validate the external ML service URL from env or settings."""
     raw = os.environ.get("ML_URL", "").strip() or get_settings().ml_url.strip()
-    if not raw:
+    if not raw or any(tok in raw for tok in ("YOUR-ML-SERVICE-URL", "YOUR_", "CHANGE_ME")):
         return ""
     parsed = urlparse(raw)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -174,7 +179,7 @@ async def get_scanning_status():
     except ModuleNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="ML service binding ML_URL is not configured and local ml package is unavailable.",
+            detail=_ML_NOT_CONFIGURED_DETAIL,
         ) from exc
 
     health = pipeline.get_pipeline_health()
@@ -299,7 +304,7 @@ async def process_book_cover(
         except ModuleNotFoundError as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="ML service binding ML_URL is not configured and local ml package is unavailable.",
+                detail=_ML_NOT_CONFIGURED_DETAIL,
             ) from exc
         except ValueError as exc:
             logger.warning("Invalid image rejected for '%s': %s", file.filename, exc)
@@ -410,7 +415,13 @@ async def submit_classification_correction(
                 detail="Unable to record correction in external ML service.",
             ) from exc
 
-    classification = _import_local_ml_module("classification")
+    try:
+        classification = _import_local_ml_module("classification")
+    except ModuleNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=_ML_NOT_CONFIGURED_DETAIL,
+        ) from exc
     saved_path = classification.save_operator_correction(
         title=payload.title,
         author=payload.author,
