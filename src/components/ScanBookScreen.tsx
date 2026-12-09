@@ -40,6 +40,52 @@ interface ScanBookScreenProps {
   authToken?: string | null;
 }
 
+const TARGET_SERVERLESS_UPLOAD_BYTES = 3.5 * 1024 * 1024;
+const MAX_UPLOAD_INPUT_BYTES = 15 * 1024 * 1024;
+
+function compressLargeImageForUpload(file: File): Promise<File> {
+  if (file.size <= TARGET_SERVERLESS_UPLOAD_BYTES) {
+    return Promise.resolve(file);
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    const tmpUrl = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(tmpUrl);
+      const maxEdge = 1800;
+      const w = img.naturalWidth || 1280;
+      const h = img.naturalHeight || 720;
+      const scale = Math.min(1, maxEdge / Math.max(w, h));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(file);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      canvas.toBlob(
+        (blob) => {
+          if (!blob || blob.size >= file.size) {
+            resolve(file);
+            return;
+          }
+          const baseName = file.name.replace(/\.[^.]+$/, '');
+          resolve(new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' }));
+        },
+        'image/jpeg',
+        0.88
+      );
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(tmpUrl);
+      resolve(file);
+    };
+    img.src = tmpUrl;
+  });
+}
+
 function analyzeImageQualityFromCanvas(canvas: HTMLCanvasElement): ImageQualitySummary {
   const sampleW = Math.min(320, canvas.width);
   const sampleH = Math.max(1, Math.round((canvas.height / Math.max(1, canvas.width)) * sampleW));
@@ -312,11 +358,11 @@ export const ScanBookScreen: React.FC<ScanBookScreenProps> = ({
     canvas.toBlob(
       (blob) => {
         if (!blob) {
-          setCaptureError('Failed to encode captured webcam frame as PNG.');
+          setCaptureError('Failed to encode captured webcam frame.');
           return;
         }
-        const fileName = `webcam-book-cover-${Date.now()}.png`;
-        const imageFile = new File([blob], fileName, { type: 'image/png' });
+        const fileName = `webcam-book-cover-${Date.now()}.jpg`;
+        const imageFile = new File([blob], fileName, { type: 'image/jpeg' });
 
         revokePreviousObjectUrl();
         const objectUrl = URL.createObjectURL(imageFile);
@@ -331,8 +377,8 @@ export const ScanBookScreen: React.FC<ScanBookScreenProps> = ({
         });
         stopCamera();
       },
-      'image/png',
-      1.0
+      'image/jpeg',
+      0.92
     );
   };
 
@@ -386,26 +432,32 @@ export const ScanBookScreen: React.FC<ScanBookScreenProps> = ({
     }, 1200);
   };
 
-  const handleFile = (file: File) => {
+  const handleFile = async (file: File) => {
     setCaptureError('');
     if (!file.type.startsWith('image/')) {
       setCaptureError('Please select a valid image file (PNG, JPG, or WEBP).');
       return;
     }
+    if (file.size > MAX_UPLOAD_INPUT_BYTES) {
+      setCaptureError('Image exceeds 15 MB limit. Please upload a smaller book cover photo.');
+      return;
+    }
+
+    const preparedFile = await compressLargeImageForUpload(file);
 
     stopCamera();
     stopIpLivePreview();
     revokePreviousObjectUrl();
-    const objectUrl = URL.createObjectURL(file);
+    const objectUrl = URL.createObjectURL(preparedFile);
     objectUrlRef.current = objectUrl;
-    measureQualityFromImageFile(file, objectUrl, 'upload');
+    measureQualityFromImageFile(preparedFile, objectUrl, 'upload');
   };
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
     const file = e.dataTransfer.files?.[0];
-    if (file) handleFile(file);
+    if (file) void handleFile(file);
   };
 
   const handleRetake = () => {

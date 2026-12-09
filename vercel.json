@@ -5,12 +5,23 @@
       "root": ".",
       "framework": "vite",
       "buildCommand": "npm run build",
-      "outputDirectory": "dist"
+      "outputDirectory": "dist",
+      "rewrites": [
+        {
+          "source": "/((?!assets/|favicon\\.ico).*)",
+          "destination": "/index.html"
+        }
+      ]
     },
     "backend": {
       "root": "backend",
       "framework": "fastapi",
       "entrypoint": "main.py",
+      "functions": {
+        "main.py": {
+          "maxDuration": 60
+        }
+      },
       "bindings": [
         {
           "type": "service",
@@ -23,7 +34,13 @@
     "ml": {
       "root": "ml",
       "framework": "fastapi",
-      "entrypoint": "main.py"
+      "entrypoint": "main.py",
+      "functions": {
+        "main.py": {
+          "maxDuration": 60,
+          "memory": 3008
+        }
+      }
     }
   },
   "rewrites": [

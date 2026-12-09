@@ -340,3 +340,34 @@ def test_invalid_image_returns_400(scanning_client):
         files={"file": ("not_an_image.txt", b"hello world", "text/plain")},
     )
     assert res.status_code == 400
+
+
+def test_ml_url_service_binding_forwarding(scanning_client, monkeypatch):
+    """Verify backend routes /api/scanning/* cleanly through the ML_URL Vercel service binding."""
+    import httpx
+    from ml.main import app as ml_app
+
+    client, headers = scanning_client
+    monkeypatch.setenv("ML_URL", "http://ml.internal")
+
+    real_async_client = httpx.AsyncClient
+
+    class _BoundAsyncClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("transport", httpx.ASGITransport(app=ml_app))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _BoundAsyncClient)
+
+    status_res = client.get("/api/scanning/status")
+    assert status_res.status_code == 200, status_res.text
+    assert status_res.json()["ml_pipeline_ready"] is True
+
+    blank_res = client.post(
+        "/api/scanning/process",
+        headers=headers,
+        files={"file": ("blank.png", _render_blank_png(), "image/png")},
+        data={"enable_external_lookup": "false"},
+    )
+    assert blank_res.status_code == 200, blank_res.text
+    assert blank_res.json()["processing_status"] == "no_text_detected"

@@ -119,11 +119,17 @@ export async function processBookCoverImage(
   } catch {
     throw new ApiRequestError(
       0,
-      `Backend unavailable at ${API_BASE_URL}. Ensure the FastAPI server is running.`
+      `Backend unavailable at ${API_BASE_URL || window.location.origin}. Ensure the FastAPI server is running.`
     );
   }
 
   if (!response.ok) {
+    if (response.status === 413) {
+      throw new ApiRequestError(
+        413,
+        'Book cover image exceeds the server upload payload limit (4.5 MB on standard Vercel serverless). Try capturing or uploading a smaller image.'
+      );
+    }
     throw new ApiRequestError(response.status, await parseErrorDetail(response));
   }
 
@@ -184,7 +190,7 @@ export async function fetchAndroidIpCameraSnapshot(
   } catch {
     throw new ApiRequestError(
       0,
-      `Backend unavailable at ${API_BASE_URL}. Ensure the FastAPI server is running.`
+      `Backend unavailable at ${API_BASE_URL || window.location.origin}. Ensure the FastAPI server is running.`
     );
   }
 

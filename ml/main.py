@@ -27,6 +27,7 @@ app = FastAPI(
     version="1.0.0",
     description="Internal OCR, metadata extraction, and academic subject classification service.",
 )
+MAX_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 
 
 class CorrectionPayload(BaseModel):
@@ -72,6 +73,11 @@ async def process_cover(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is empty.",
+        )
+    if len(image_bytes) > MAX_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Uploaded cover image exceeds the 15 MB limit.",
         )
 
     try:
