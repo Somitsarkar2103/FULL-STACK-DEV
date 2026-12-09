@@ -7,6 +7,16 @@ import sys
 import types
 from typing import List, Optional
 
+# Constrain BLAS/OpenMP thread arenas for 1 vCPU / 2 GiB Cloud Run containers
+for _env_key, _env_val in (
+    ("OMP_NUM_THREADS", "1"),
+    ("OPENBLAS_NUM_THREADS", "1"),
+    ("MKL_NUM_THREADS", "1"),
+    ("NUMEXPR_NUM_THREADS", "1"),
+    ("VECLIB_MAXIMUM_THREADS", "1"),
+):
+    os.environ.setdefault(_env_key, _env_val)
+
 # Allow `from ml.*` imports to resolve when deployed standalone (e.g. Docker WORKDIR=/app)
 _ML_DIR = Path(__file__).resolve().parent
 try:

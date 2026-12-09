@@ -1,0 +1,55 @@
+# Cloud Build configuration for SmartLib AI ML Service (Google Cloud Run)
+# Strict zero-upgrade / request-based scaling configuration:
+#   - Region: asia-south1 (Mumbai)
+#   - Min instances: 0 (scale-to-zero), Max instances: 1
+#   - Compute: 1 vCPU, 2 GiB RAM, concurrency 1, request-based billing (--cpu-throttling)
+#
+# Usage (after enabling Cloud Run, Cloud Build, Artifact Registry, Secret Manager, and creating secret `smartlib-ml-api-key`):
+#   gcloud builds submit ml --config=ml/cloudbuild.yaml
+
+substitutions:
+  _REGION: asia-south1
+  _REPOSITORY: smartlib-ml
+  _SERVICE_NAME: smartlib-ml-service
+  _SECRET_NAME: smartlib-ml-api-key
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:$COMMIT_SHA
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:latest
+      - .
+
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - --all-tags
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}
+
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE_NAME}
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:$COMMIT_SHA
+      - --region=${_REGION}
+      - --platform=managed
+      - --port=8080
+      - --cpu=1
+      - --memory=2Gi
+      - --min-instances=0
+      - --max-instances=1
+      - --concurrency=1
+      - --timeout=120
+      - --cpu-throttling
+      - --allow-unauthenticated
+      - --set-env-vars=MAX_IMAGE_UPLOAD_MB=15,EASYOCR_MODEL_DIR=/app/models/easyocr
+      - --set-secrets=ML_API_KEY=${_SECRET_NAME}:latest
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:$COMMIT_SHA
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:latest

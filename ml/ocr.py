@@ -1,6 +1,7 @@
 """Stage 3: Optical Character Recognition (OCR) using EasyOCR with orientation fallback."""
 
 from dataclasses import dataclass
+import gc
 import os
 from pathlib import Path
 import threading
@@ -43,6 +44,13 @@ def _get_easyocr_reader():
         with _READER_LOCK:
             if _READER_INSTANCE is None:
                 import easyocr
+                import torch
+
+                try:
+                    torch.set_num_threads(1)
+                    torch.set_num_interop_threads(1)
+                except RuntimeError:
+                    pass
 
                 model_dir = EASYOCR_MODELS_DIR
                 try:
@@ -109,39 +117,50 @@ def extract_text_from_image(
     - If orientation looks sideways/upside-down (0-1 lines or very low confidence),
       tries 90/270/180-degree rotations and keeps the best-scoring pass.
     """
+    import torch
+
     reader = _get_easyocr_reader()
+    read_kwargs = {
+        "detail": 1,
+        "paragraph": False,
+        "canvas_size": 1280,
+        "mag_ratio": 1.0,
+    }
 
-    lines = _parse_easyocr_detections(reader.readtext(enhanced_bgr, detail=1, paragraph=False))
-    best_rotation = 0
+    with torch.inference_mode():
+        lines = _parse_easyocr_detections(reader.readtext(enhanced_bgr, **read_kwargs))
+        best_rotation = 0
 
-    if len(lines) < 2 and enhanced_gray is not None:
-        gray_lines = _parse_easyocr_detections(
-            reader.readtext(enhanced_gray, detail=1, paragraph=False)
-        )
-        if _score_ocr_pass(gray_lines) > _score_ocr_pass(lines):
-            lines = gray_lines
-
-    # Orientation fallback only if initial reading produced minimal or low-confidence text
-    initial_mean_conf = (
-        sum(l.confidence for l in lines) / len(lines) if lines else 0.0
-    )
-    if len(lines) <= 1 or initial_mean_conf < 0.35:
-        best_score = _score_ocr_pass(lines)
-        rotations = [
-            (90, cv2.ROTATE_90_CLOCKWISE),
-            (270, cv2.ROTATE_90_COUNTERCLOCKWISE),
-            (180, cv2.ROTATE_180),
-        ]
-        for deg, rot_flag in rotations:
-            rotated_bgr = cv2.rotate(enhanced_bgr, rot_flag)
-            rot_lines = _parse_easyocr_detections(
-                reader.readtext(rotated_bgr, detail=1, paragraph=False)
+        if len(lines) < 2 and enhanced_gray is not None:
+            gray_lines = _parse_easyocr_detections(
+                reader.readtext(enhanced_gray, **read_kwargs)
             )
-            rot_score = _score_ocr_pass(rot_lines)
-            if rot_score > best_score * 1.25 and len(rot_lines) >= 2:
-                lines = rot_lines
-                best_score = rot_score
-                best_rotation = deg
+            if _score_ocr_pass(gray_lines) > _score_ocr_pass(lines):
+                lines = gray_lines
+
+        # Orientation fallback only if initial reading produced minimal or low-confidence text
+        initial_mean_conf = (
+            sum(l.confidence for l in lines) / len(lines) if lines else 0.0
+        )
+        if len(lines) <= 1 or initial_mean_conf < 0.35:
+            best_score = _score_ocr_pass(lines)
+            rotations = [
+                (90, cv2.ROTATE_90_CLOCKWISE),
+                (270, cv2.ROTATE_90_COUNTERCLOCKWISE),
+                (180, cv2.ROTATE_180),
+            ]
+            for deg, rot_flag in rotations:
+                rotated_bgr = cv2.rotate(enhanced_bgr, rot_flag)
+                rot_lines = _parse_easyocr_detections(
+                    reader.readtext(rotated_bgr, **read_kwargs)
+                )
+                rot_score = _score_ocr_pass(rot_lines)
+                if rot_score > best_score * 1.25 and len(rot_lines) >= 2:
+                    lines = rot_lines
+                    best_score = rot_score
+                    best_rotation = deg
+
+    gc.collect()
 
     raw_text = [line.text for line in lines]
     mean_conf = (

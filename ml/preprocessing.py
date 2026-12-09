@@ -44,7 +44,7 @@ def decode_image_bytes(image_bytes: bytes) -> np.ndarray:
         return image
 
 
-def resize_for_ocr(image: np.ndarray, max_dim: int = 1600, min_width: int = 720) -> np.ndarray:
+def resize_for_ocr(image: np.ndarray, max_dim: int = 1280, min_width: int = 640) -> np.ndarray:
     """Resize image proportionally so cover text is sharp and large enough for OCR."""
     height, width = image.shape[:2]
     if width < min_width and max(height, width) > 0:
