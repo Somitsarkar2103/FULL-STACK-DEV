@@ -1,6 +1,7 @@
 """Stage 3: Optical Character Recognition (OCR) using EasyOCR with orientation fallback."""
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import threading
 from typing import List, Tuple
@@ -8,7 +9,10 @@ from typing import List, Tuple
 import cv2
 import numpy as np
 
-EASYOCR_MODELS_DIR = Path(__file__).resolve().parent / "models" / "easyocr"
+EASYOCR_MODELS_DIR = Path(
+    os.environ.get("EASYOCR_MODEL_DIR", "").strip()
+    or (Path(__file__).resolve().parent / "models" / "easyocr")
+)
 
 _READER_LOCK = threading.Lock()
 _READER_INSTANCE = None

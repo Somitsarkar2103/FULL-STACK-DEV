@@ -90,10 +90,12 @@ def root():
 
 @app.get("/health", tags=["Health"])
 @app.get("/api/health", tags=["Health"])
-def health_check():
+async def health_check():
     db_ok, db_message = check_database_connection()
+    ml_status = await scanning.check_ml_service_health()
     return {
         "status": "ok" if db_ok else "degraded",
         "database_connected": db_ok,
         "database_message": db_message,
+        "ml_service": ml_status,
     }

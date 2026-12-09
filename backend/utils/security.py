@@ -32,6 +32,13 @@ def create_access_token(
     expires_delta: Optional[timedelta] = None,
 ) -> str:
     settings = get_settings()
+    try:
+        secret = settings.validate_jwt_secret()
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server authentication configuration error.",
+        ) from exc
     expire = datetime.now(timezone.utc) + (
         expires_delta or timedelta(minutes=settings.access_token_expire_minutes)
     )
@@ -42,13 +49,19 @@ def create_access_token(
         "name": name,
         "exp": expire,
     }
-    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    return jwt.encode(payload, secret, algorithm=settings.jwt_algorithm)
 
 
 def decode_access_token(token: str) -> Dict[str, Any]:
     settings = get_settings()
     try:
-        return jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+        secret = settings.validate_jwt_secret()
+        return jwt.decode(token, secret, algorithms=[settings.jwt_algorithm])
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server authentication configuration error.",
+        ) from exc
     except JWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

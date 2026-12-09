@@ -1,11 +1,13 @@
-"""Internal FastAPI service entrypoint for SmartLib AI OCR & ML pipeline."""
+"""External FastAPI service entrypoint for SmartLib AI OCR & ML pipeline."""
 
+import hmac
+import os
 from pathlib import Path
 import sys
 import types
 from typing import List, Optional
 
-# Allow `from ml.*` imports to resolve when deployed standalone with root="ml" on Vercel
+# Allow `from ml.*` imports to resolve when deployed standalone (e.g. Docker WORKDIR=/app)
 _ML_DIR = Path(__file__).resolve().parent
 try:
     import ml as _ml_pkg  # noqa: F401
@@ -16,7 +18,8 @@ except ModuleNotFoundError:
     _pkg.__file__ = str(_ML_DIR / "__init__.py")
     sys.modules["ml"] = _pkg
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from ml.classification import TARGET_CATEGORIES, save_operator_correction
@@ -25,9 +28,32 @@ from ml.pipeline import get_pipeline_health, process_book_cover_bytes
 app = FastAPI(
     title="SmartLib AI ML Service",
     version="1.0.0",
-    description="Internal OCR, metadata extraction, and academic subject classification service.",
+    description="Standalone OCR, metadata extraction, and academic subject classification service.",
 )
-MAX_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+MAX_IMAGE_UPLOAD_BYTES = int(os.environ.get("MAX_IMAGE_UPLOAD_MB", "15")) * 1024 * 1024
+
+_raw_cors = os.environ.get("CORS_ORIGINS", "")
+_cors_origins = [o.strip() for o in _raw_cors.split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
+    )
+
+
+def verify_ml_api_key(x_ml_api_key: Optional[str] = Header(default=None)) -> None:
+    """Protect ML endpoints with shared secret when ML_API_KEY is configured."""
+    expected = os.environ.get("ML_API_KEY", "").strip()
+    if not expected:
+        return
+    provided = (x_ml_api_key or "").strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing ML service API key.",
+        )
 
 
 class CorrectionPayload(BaseModel):
@@ -41,10 +67,15 @@ class CorrectionPayload(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "ml"}
+    health_data = get_pipeline_health()
+    return {
+        "status": "ok" if health_data["ml_pipeline_ready"] else "degraded",
+        "service": "ml",
+        "ml_pipeline_ready": bool(health_data["ml_pipeline_ready"]),
+    }
 
 
-@app.get("/status")
+@app.get("/status", dependencies=[Depends(verify_ml_api_key)])
 def pipeline_status():
     health_data = get_pipeline_health()
     if health_data["ml_pipeline_ready"] and health_data["classifier_trained"]:
@@ -63,11 +94,21 @@ def pipeline_status():
     }
 
 
-@app.post("/process")
+@app.post("/process", dependencies=[Depends(verify_ml_api_key)])
 async def process_cover(
     file: UploadFile = File(...),
     enable_external_lookup: bool = Form(default=True),
 ):
+    if (
+        file.content_type
+        and file.content_type != "application/octet-stream"
+        and not file.content_type.startswith("image/")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image file type. Upload PNG, JPG, or WEBP.",
+        )
+
     image_bytes = await file.read()
     if not image_bytes:
         raise HTTPException(
@@ -77,7 +118,7 @@ async def process_cover(
     if len(image_bytes) > MAX_IMAGE_UPLOAD_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Uploaded cover image exceeds the 15 MB limit.",
+            detail="Uploaded cover image exceeds maximum allowed size.",
         )
 
     try:
@@ -112,7 +153,7 @@ async def process_cover(
     }
 
 
-@app.post("/correction")
+@app.post("/correction", dependencies=[Depends(verify_ml_api_key)])
 def log_correction(payload: CorrectionPayload):
     if payload.corrected_category not in TARGET_CATEGORIES:
         raise HTTPException(

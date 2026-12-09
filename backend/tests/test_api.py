@@ -281,3 +281,53 @@ def test_full_library_crud_search_availability_and_rbac(client):
     del_book = test_client.delete(f"/api/books/{b2_id}", headers=admin_headers)
     assert del_book.status_code == 204
     assert test_client.get(f"/api/books/{b2_id}").status_code == 404
+
+
+def test_admin_register_protected_and_production_secret_guard(client):
+    from backend.config.settings import Settings
+
+    test_client, _ = client
+
+    # First admin creation succeeds on an empty operators table
+    admin_token = _register_admin(test_client)
+    student_token, _ = _register_student(test_client)
+
+    # Subsequent unauthenticated admin registration must be rejected
+    unauth = test_client.post(
+        "/api/auth/admin/register",
+        json={
+            "name": "Rogue Operator",
+            "email": "rogue@university.edu",
+            "password": "RoguePassword123!",
+        },
+    )
+    assert unauth.status_code == 401
+
+    # Student token must also be forbidden from creating admin accounts
+    as_student = test_client.post(
+        "/api/auth/admin/register",
+        headers={"Authorization": f"Bearer {student_token}"},
+        json={
+            "name": "Escalated Student",
+            "email": "esc@university.edu",
+            "password": "RoguePassword123!",
+        },
+    )
+    assert as_student.status_code == 403
+
+    # Authenticated admin can register another operator
+    as_admin = test_client.post(
+        "/api/auth/admin/register",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={
+            "name": "Second Operator",
+            "email": "second@university.edu",
+            "password": "SecondPassword123!",
+        },
+    )
+    assert as_admin.status_code == 201
+
+    # Production settings guard rejects default fallback JWT secret
+    prod_settings = Settings(_env_file=None, app_env="production")
+    with pytest.raises(RuntimeError):
+        prod_settings.validate_jwt_secret()

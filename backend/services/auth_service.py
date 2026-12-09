@@ -17,6 +17,12 @@ from backend.utils.security import create_access_token, hash_password, verify_pa
 
 
 def register_admin(db: Session, payload: AdminRegisterRequest) -> TokenResponse:
+    name = payload.name.strip()
+    if len(name) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Full name must be at least 2 characters.",
+        )
     email = payload.email.lower().strip()
     existing = db.query(Operator).filter(func.lower(Operator.email) == email).first()
     if existing:
@@ -26,12 +32,19 @@ def register_admin(db: Session, payload: AdminRegisterRequest) -> TokenResponse:
         )
 
     operator = Operator(
-        name=payload.name.strip(),
+        name=name,
         email=email,
         password_hash=hash_password(payload.password),
     )
     db.add(operator)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An operator account with this email already exists.",
+        ) from exc
     db.refresh(operator)
 
     token = create_access_token(
@@ -65,9 +78,9 @@ def ensure_default_admin(db: Session) -> bool:
 
     settings = get_settings()
     email = (settings.default_admin_email or "").lower().strip()
-    password = settings.default_admin_password or ""
-    if not email or _is_placeholder_secret(password):
+    if not email or not settings.has_safe_bootstrap_admin_password():
         return False
+    password = settings.default_admin_password
 
     existing = db.query(Operator).filter(func.lower(Operator.email) == email).first()
     if existing is not None:
@@ -94,7 +107,7 @@ def login_admin(db: Session, payload: AdminLoginRequest) -> TokenResponse:
         total_ops = db.query(Operator).count()
         if (
             total_ops == 0
-            and not _is_placeholder_secret(settings.default_admin_password)
+            and settings.has_safe_bootstrap_admin_password()
             and email == settings.default_admin_email.lower().strip()
             and payload.password == settings.default_admin_password
         ):

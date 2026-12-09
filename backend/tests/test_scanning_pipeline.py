@@ -343,12 +343,18 @@ def test_invalid_image_returns_400(scanning_client):
 
 
 def test_ml_url_service_binding_forwarding(scanning_client, monkeypatch):
-    """Verify backend routes /api/scanning/* cleanly through the ML_URL Vercel service binding."""
+    """Verify backend routes /api/scanning/* and /api/health cleanly to external ML_URL with ML_API_KEY."""
     import httpx
     from ml.main import app as ml_app
 
     client, headers = scanning_client
-    monkeypatch.setenv("ML_URL", "http://ml.internal")
+    monkeypatch.setenv("ML_URL", "https://ml-secret-host.internal")
+    monkeypatch.setenv("ML_API_KEY", "test-shared-ml-secret")
+
+    # Direct unauthenticated call to ML /status must be rejected when ML_API_KEY is active
+    ml_direct = TestClient(ml_app)
+    assert ml_direct.get("/health").status_code == 200
+    assert ml_direct.get("/status").status_code == 401
 
     real_async_client = httpx.AsyncClient
 
@@ -358,6 +364,14 @@ def test_ml_url_service_binding_forwarding(scanning_client, monkeypatch):
             super().__init__(*args, **kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", _BoundAsyncClient)
+
+    health_res = client.get("/api/health")
+    assert health_res.status_code == 200, health_res.text
+    health_json = health_res.json()
+    assert health_json["ml_service"]["configured"] is True
+    assert health_json["ml_service"]["mode"] == "external"
+    assert health_json["ml_service"]["reachable"] is True
+    assert "ml-secret-host" not in health_res.text
 
     status_res = client.get("/api/scanning/status")
     assert status_res.status_code == 200, status_res.text
@@ -371,3 +385,38 @@ def test_ml_url_service_binding_forwarding(scanning_client, monkeypatch):
     )
     assert blank_res.status_code == 200, blank_res.text
     assert blank_res.json()["processing_status"] == "no_text_detected"
+
+
+def test_ml_service_unreachable_returns_503_without_leaking_url(scanning_client, monkeypatch):
+    import httpx
+
+    client, headers = scanning_client
+    monkeypatch.setenv("ML_URL", "https://private-ml-secret.internal:9999")
+    monkeypatch.setenv("ML_API_KEY", "super-secret-ml-key")
+
+    class _FailingAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, *args, **kwargs):
+            raise httpx.ConnectError("connection refused")
+
+        async def post(self, *args, **kwargs):
+            raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FailingAsyncClient)
+
+    res = client.post(
+        "/api/scanning/process",
+        headers=headers,
+        files={"file": ("blank.png", _render_blank_png(), "image/png")},
+    )
+    assert res.status_code == 503
+    assert "private-ml-secret" not in res.text
+    assert "super-secret-ml-key" not in res.text

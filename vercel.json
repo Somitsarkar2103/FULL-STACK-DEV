@@ -21,25 +21,6 @@
         "main.py": {
           "maxDuration": 60
         }
-      },
-      "bindings": [
-        {
-          "type": "service",
-          "service": "ml",
-          "format": "url",
-          "env": "ML_URL"
-        }
-      ]
-    },
-    "ml": {
-      "root": "ml",
-      "framework": "fastapi",
-      "entrypoint": "main.py",
-      "functions": {
-        "main.py": {
-          "maxDuration": 60,
-          "memory": 3008
-        }
       }
     }
   },

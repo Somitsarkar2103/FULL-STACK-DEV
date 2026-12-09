@@ -4,6 +4,10 @@ from typing import List
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+_DEV_FALLBACK_JWT_SECRET = "smartlib-dev-secret-change-in-production"
+_DEV_FALLBACK_ADMIN_PASSWORD = "Admin@SmartLib2026"
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
@@ -16,12 +20,16 @@ class Settings(BaseSettings):
     supabase_url: str = ""
     supabase_anon_key: str = ""
 
-    jwt_secret_key: str = "smartlib-dev-secret-change-in-production"
+    jwt_secret_key: str = _DEV_FALLBACK_JWT_SECRET
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 720
 
     default_admin_email: str = "admin@university.edu"
-    default_admin_password: str = "Admin@SmartLib2026"
+    default_admin_password: str = _DEV_FALLBACK_ADMIN_PASSWORD
+
+    # External ML / OCR Service configuration (injected or set in Vercel Dashboard)
+    ml_url: str = ""
+    ml_api_key: str = ""
 
     cors_origins: str = (
         "http://localhost:3000,http://127.0.0.1:3000,"
@@ -45,6 +53,31 @@ class Settings(BaseSettings):
                 if origin not in origins:
                     origins.append(origin)
         return origins
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.strip().lower() == "production" or os.environ.get("VERCEL") == "1"
+
+    def validate_jwt_secret(self) -> str:
+        secret = (self.jwt_secret_key or "").strip()
+        if self.is_production and (
+            not secret
+            or secret == _DEV_FALLBACK_JWT_SECRET
+            or "CHANGE_ME" in secret
+            or len(secret) < 16
+        ):
+            raise RuntimeError(
+                "Unsafe JWT_SECRET_KEY in production. Set a strong secret (>= 16 chars) in environment variables."
+            )
+        return secret
+
+    def has_safe_bootstrap_admin_password(self) -> bool:
+        pwd = (self.default_admin_password or "").strip()
+        if not pwd or any(tok in pwd for tok in ("YOUR_", "CHANGE_ME", "REPLACE_WITH")):
+            return False
+        if self.is_production and (pwd == _DEV_FALLBACK_ADMIN_PASSWORD or len(pwd) < 10):
+            return False
+        return True
 
     @property
     def normalized_database_url(self) -> str:

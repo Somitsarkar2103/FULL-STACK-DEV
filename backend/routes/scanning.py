@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Resp
 from sqlalchemy.orm import Session
 
 from backend.config.database import SessionLocal, get_db
+from backend.config.settings import get_settings
 from backend.schemas.scanning import (
     ClassificationCorrectionRequest,
     ClassificationCorrectionResponse,
@@ -46,8 +47,20 @@ router = APIRouter(prefix="/api/scanning", tags=["AI Scanning"])
 
 
 def _get_ml_service_url() -> str:
-    """Return the bound internal ML service URL injected by Vercel (if configured)."""
-    return os.environ.get("ML_URL", "").strip()
+    """Return and validate the external/bound ML service URL from env or settings."""
+    raw = os.environ.get("ML_URL", "").strip() or get_settings().ml_url.strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        logger.error("Invalid ML_URL scheme or host configured.")
+        return ""
+    return raw
+
+
+def _get_ml_headers() -> Dict[str, str]:
+    key = os.environ.get("ML_API_KEY", "").strip() or get_settings().ml_api_key.strip()
+    return {"X-ML-API-Key": key} if key else {}
 
 
 def _import_local_ml_module(module_name: str):
@@ -67,6 +80,52 @@ def _import_local_ml_module(module_name: str):
 def _build_ml_endpoint(base_url: str, path: str) -> str:
     normalized = base_url if base_url.endswith("/") else f"{base_url}/"
     return urljoin(normalized, path.lstrip("/"))
+
+
+async def check_ml_service_health() -> Dict[str, Any]:
+    """Verify backend-to-ML connectivity without exposing private ML_URL details."""
+    ml_url = _get_ml_service_url()
+    if ml_url:
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=3.0, read=5.0, write=3.0, pool=3.0)
+            ) as client:
+                resp = await client.get(
+                    _build_ml_endpoint(ml_url, "health"),
+                    headers=_get_ml_headers(),
+                )
+                resp.raise_for_status()
+            return {
+                "configured": True,
+                "mode": "external",
+                "reachable": True,
+                "status": "ok",
+            }
+        except Exception as exc:
+            logger.warning("ML service /health probe failed: %s", exc)
+            return {
+                "configured": True,
+                "mode": "external",
+                "reachable": False,
+                "status": "unreachable",
+            }
+
+    try:
+        pipeline = _import_local_ml_module("pipeline")
+        health = pipeline.get_pipeline_health()
+        return {
+            "configured": bool(health.get("ml_pipeline_ready")),
+            "mode": "local_inprocess",
+            "reachable": bool(health.get("ml_pipeline_ready")),
+            "status": "ok" if health.get("ml_pipeline_ready") else "degraded",
+        }
+    except ModuleNotFoundError:
+        return {
+            "configured": False,
+            "mode": "unconfigured",
+            "reachable": False,
+            "status": "unconfigured",
+        }
 
 
 def _get_optional_db(request: Request):
@@ -91,18 +150,23 @@ async def get_scanning_status():
     ml_url = _get_ml_service_url()
     if ml_url:
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(_build_ml_endpoint(ml_url, "status"))
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
+            ) as client:
+                resp = await client.get(
+                    _build_ml_endpoint(ml_url, "status"),
+                    headers=_get_ml_headers(),
+                )
                 resp.raise_for_status()
                 return ScanningStatusResponse(**resp.json())
         except Exception as exc:
-            logger.warning("ML service /status unreachable at %s: %s", ml_url, exc)
+            logger.warning("ML service /status check failed: %s", exc)
             return ScanningStatusResponse(
                 ml_pipeline_ready=False,
                 opencv_available=False,
                 easyocr_available=False,
                 classifier_trained=False,
-                message=f"Internal ML service unavailable: {exc}",
+                message="External ML recognition service is currently unavailable.",
             )
 
     try:
@@ -149,6 +213,12 @@ async def process_book_cover(
       6. Scikit-learn subject classification
       7. Post-OCR Supabase fuzzy/ISBN database matching & copy availability calculation
     """
+    if file.content_type and file.content_type not in ("application/octet-stream",) and not file.content_type.startswith("image/"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image file type. Please upload PNG, JPG, or WEBP.",
+        )
+
     image_bytes = await file.read()
     if not image_bytes:
         raise HTTPException(
@@ -173,9 +243,12 @@ async def process_book_cover(
     ml_data: Dict[str, Any]
     if ml_url:
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
+            ) as client:
                 resp = await client.post(
                     _build_ml_endpoint(ml_url, "process"),
+                    headers=_get_ml_headers(),
                     files={
                         "file": (
                             file.filename or "cover.jpg",
@@ -188,15 +261,32 @@ async def process_book_cover(
             if resp.status_code == status.HTTP_400_BAD_REQUEST:
                 detail = resp.json().get("detail", "Invalid image.")
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+            if resp.status_code == status.HTTP_413_REQUEST_ENTITY_TOO_LARGE:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="Uploaded cover image exceeds ML service payload limit.",
+                )
             resp.raise_for_status()
             ml_data = resp.json()
         except HTTPException:
             raise
+        except httpx.TimeoutException as exc:
+            logger.warning("ML service timed out processing '%s': %s", file.filename, exc)
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="Book cover recognition timed out. Please retry in a few moments.",
+            ) from exc
+        except httpx.ConnectError as exc:
+            logger.warning("Unable to connect to ML service for '%s': %s", file.filename, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="External ML recognition service is temporarily unreachable.",
+            ) from exc
         except Exception as exc:
-            logger.exception("Internal ML service call failed for '%s'", file.filename)
+            logger.exception("External ML service call failed for '%s'", file.filename)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Book cover recognition service failed: {exc}",
+                detail="Book cover recognition service returned an unexpected error.",
             ) from exc
     else:
         try:
@@ -297,17 +387,27 @@ async def submit_classification_correction(
     ml_url = _get_ml_service_url()
     if ml_url:
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
+            ) as client:
                 resp = await client.post(
                     _build_ml_endpoint(ml_url, "correction"),
+                    headers=_get_ml_headers(),
                     json=payload.model_dump(),
                 )
                 resp.raise_for_status()
                 return ClassificationCorrectionResponse(**resp.json())
+        except httpx.TimeoutException as exc:
+            logger.warning("ML service timed out saving correction: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="ML correction service timed out.",
+            ) from exc
         except Exception as exc:
+            logger.warning("Unable to record correction in ML service: %s", exc)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Unable to record correction in internal ML service: {exc}",
+                detail="Unable to record correction in external ML service.",
             ) from exc
 
     classification = _import_local_ml_module("classification")
